@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const helmet = require('helmet');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
@@ -14,9 +15,138 @@ const TELEMETRY_FILE = path.join(DATA_DIR, 'telemetry.json');
 const API_BASE_URL = (process.env.API_BASE_URL || 'https://integrate.api.nvidia.com/v1').replace(/\/$/, '');
 const API_KEY = process.env.API_KEY || '';
 const API_MODEL = process.env.API_MODEL || 'minimaxai/minimax-m3.1-flash';
-const FALLBACK_MODELS = [API_MODEL, 'minimaxai/minimax-m3.1-flash', 'meta/llama-3.2-11b-vision-instruct'].filter((v, i, a) => v && a.indexOf(v) === i);
+const IS_NVIDIA_API = /nvidia\.com/i.test(API_BASE_URL);
+const CUSTOM_FALLBACKS = (process.env.API_FALLBACK_MODELS || '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+const DEFAULT_FALLBACKS = IS_NVIDIA_API
+  ? ['minimaxai/minimax-m3.1-flash', 'meta/llama-3.1-8b-instruct', 'meta/llama-3.2-11b-vision-instruct']
+  : [];
+const FALLBACK_MODELS = [API_MODEL, ...CUSTOM_FALLBACKS, ...DEFAULT_FALLBACKS]
+  .filter((v, i, a) => v && a.indexOf(v) === i);
 const OWNER_TOKEN = process.env.TELEMETRY_ADMIN_TOKEN || '';
 const SITE_ORIGIN = process.env.SITE_ORIGIN || '';
+
+// Persistent keep-alive connection pools eliminate repeated TCP + TLS handshakes
+const httpsAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30000,
+  maxSockets: 24,
+  maxFreeSockets: 10
+});
+const httpAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30000,
+  maxSockets: 24,
+  maxFreeSockets: 10
+});
+
+// Adaptive model health tracker to bypass temporarily stalled models
+const modelHealth = new Map();
+const MODEL_COOLDOWN_MS = 45000;
+const FIRST_TOKEN_TIMEOUT_MS = 8500;
+const STREAM_IDLE_TIMEOUT_MS = 18000;
+
+function getOrderedModels() {
+  const now = Date.now();
+  const healthy = [];
+  const cooling = [];
+  for (const model of FALLBACK_MODELS) {
+    const state = modelHealth.get(model);
+    if (state && state.cooldownUntil > now) {
+      cooling.push(model);
+    } else {
+      healthy.push(model);
+    }
+  }
+  return [...healthy, ...cooling];
+}
+
+function recordModelSuccess(model, ttftMs) {
+  const prev = modelHealth.get(model);
+  const avgTtftMs = prev?.avgTtftMs ? Math.round(prev.avgTtftMs * 0.7 + ttftMs * 0.3) : ttftMs;
+  modelHealth.set(model, { cooldownUntil: 0, avgTtftMs, failures: 0 });
+}
+
+function recordModelFailure(model) {
+  const prev = modelHealth.get(model);
+  const failures = (prev?.failures || 0) + 1;
+  modelHealth.set(model, {
+    cooldownUntil: Date.now() + Math.min(MODEL_COOLDOWN_MS * failures, 180000),
+    avgTtftMs: prev?.avgTtftMs || 0,
+    failures
+  });
+}
+
+// In-memory LRU cache for fast repeat responses on public portfolio queries
+const RESPONSE_CACHE = new Map();
+const CACHE_MAX_ENTRIES = 200;
+const CACHE_TTL_MS = 15 * 60 * 1000;
+
+function normalizeForCache(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/[?!.]+$/g, '')
+    .trim();
+}
+
+function makeCacheKey(messages) {
+  if (!messages.length || messages.length > 3) return null;
+  return messages.map(m => `${m.role}:${normalizeForCache(m.content)}`).join('|');
+}
+
+function getCachedReply(key) {
+  if (!key) return null;
+  const entry = RESPONSE_CACHE.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    RESPONSE_CACHE.delete(key);
+    return null;
+  }
+  // Refresh LRU recency
+  RESPONSE_CACHE.delete(key);
+  RESPONSE_CACHE.set(key, entry);
+  return entry.reply;
+}
+
+function setCachedReply(key, reply) {
+  if (!key || !reply) return;
+  if (RESPONSE_CACHE.size >= CACHE_MAX_ENTRIES) {
+    const oldestKey = RESPONSE_CACHE.keys().next().value;
+    if (oldestKey !== undefined) RESPONSE_CACHE.delete(oldestKey);
+  }
+  RESPONSE_CACHE.set(key, { reply, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+// Lightweight upstream TLS pre-warm with rate limit (max once per 30s)
+let lastWarmAt = 0;
+function warmUpstreamConnection() {
+  const now = Date.now();
+  if (!API_KEY || now - lastWarmAt < 30000) return;
+  lastWarmAt = now;
+  try {
+    const url = new URL(API_BASE_URL);
+    if (!['http:', 'https:'].includes(url.protocol)) return;
+    const isHttp = url.protocol === 'http:';
+    const client = isHttp ? http : https;
+    const req = client.request({
+      protocol: url.protocol,
+      hostname: url.hostname,
+      port: url.port || (isHttp ? 80 : 443),
+      path: '/',
+      method: 'HEAD',
+      agent: isHttp ? httpAgent : httpsAgent,
+      timeout: 3000
+    }, (res) => {
+      res.resume();
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => {});
+    req.end();
+  } catch {}
+}
 
 app.disable('x-powered-by');
 app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false }));
@@ -32,6 +162,8 @@ app.use((req, res, next) => {
     norm.endsWith('server.js') ||
     norm.endsWith('package.json') ||
     norm.endsWith('package-lock.json') ||
+    norm.endsWith('bun.lock') ||
+    norm.endsWith('vercel.json') ||
     norm.includes('/data/')
   ) {
     return res.status(404).send('Not Found');
@@ -61,24 +193,56 @@ function blankMetrics() {
   };
 }
 
-function readMetrics() {
-  try {
-    return JSON.parse(fs.readFileSync(TELEMETRY_FILE, 'utf8'));
-  } catch {
-    return blankMetrics();
-  }
-}
-
 // On Vercel the filesystem is read-only; detect and skip writes gracefully
 const IS_READONLY_FS = process.env.VERCEL === '1' || process.env.NOW_REGION !== undefined;
 
-function writeMetrics(m) {
-  if (IS_READONLY_FS) return; // silently skip on serverless/read-only envs
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  m.updatedAt = new Date().toISOString();
-  const tmp = TELEMETRY_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(m, null, 2));
-  fs.renameSync(tmp, TELEMETRY_FILE);
+// Keep telemetry in memory and flush asynchronously so clicks never block AI streaming
+let metricsCache = null;
+let flushTimer = null;
+let flushInFlight = false;
+let flushPending = false;
+
+function readMetrics() {
+  if (metricsCache) return metricsCache;
+  try {
+    metricsCache = JSON.parse(fs.readFileSync(TELEMETRY_FILE, 'utf8'));
+  } catch {
+    metricsCache = blankMetrics();
+  }
+  return metricsCache;
+}
+
+async function flushMetricsToDisk() {
+  if (IS_READONLY_FS || !metricsCache) return;
+  if (flushInFlight) {
+    flushPending = true;
+    return;
+  }
+  flushInFlight = true;
+  try {
+    await fs.promises.mkdir(DATA_DIR, { recursive: true });
+    metricsCache.updatedAt = new Date().toISOString();
+    const tmp = TELEMETRY_FILE + '.tmp';
+    await fs.promises.writeFile(tmp, JSON.stringify(metricsCache, null, 2));
+    await fs.promises.rename(tmp, TELEMETRY_FILE);
+  } catch {
+    // Non-fatal persistence error; keep serving from in-memory metrics
+  } finally {
+    flushInFlight = false;
+    if (flushPending) {
+      flushPending = false;
+      scheduleMetricsFlush();
+    }
+  }
+}
+
+function scheduleMetricsFlush() {
+  if (IS_READONLY_FS || flushTimer) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    flushMetricsToDisk();
+  }, 1500);
+  if (typeof flushTimer.unref === 'function') flushTimer.unref();
 }
 
 function clean(s, max = 80) {
@@ -90,7 +254,12 @@ function isTelemetryQuestion(messages) {
 }
 
 function authorized(req) {
-  return !!OWNER_TOKEN && req.get('x-telemetry-admin-token') === OWNER_TOKEN;
+  if (!OWNER_TOKEN) return false;
+  const provided = req.get('x-telemetry-admin-token') || '';
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(OWNER_TOKEN, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 function summarizeMetrics(m) {
@@ -103,38 +272,224 @@ function summarizeMetrics(m) {
   };
 }
 
-// Native HTTP/HTTPS client avoiding Undici connectTimeout issues on Windows TLS renegotiation
-function postJson(urlStr, data, headers = {}, timeoutMs = 35000) {
+// Filters <think>...</think> blocks cleanly even when split across streaming chunks
+function createThinkFilter(onEmit) {
+  let inThink = false;
+  let pending = '';
+  const OPEN_TAG = '<think>';
+  const CLOSE_TAG = '</think>';
+
+  function flushSafe(isFinal) {
+    while (pending.length > 0) {
+      if (inThink) {
+        const closeIdx = pending.indexOf(CLOSE_TAG);
+        if (closeIdx !== -1) {
+          pending = pending.slice(closeIdx + CLOSE_TAG.length).replace(/^\s+/, '');
+          inThink = false;
+          continue;
+        }
+        if (isFinal) {
+          pending = '';
+        } else if (pending.length > CLOSE_TAG.length) {
+          pending = pending.slice(-(CLOSE_TAG.length - 1));
+        }
+        break;
+      } else {
+        const openIdx = pending.indexOf(OPEN_TAG);
+        if (openIdx !== -1) {
+          if (openIdx > 0) onEmit(pending.slice(0, openIdx));
+          pending = pending.slice(openIdx + OPEN_TAG.length);
+          inThink = true;
+          continue;
+        }
+        if (isFinal) {
+          onEmit(pending);
+          pending = '';
+          break;
+        }
+        // Hold trailing characters only if they could be the start of "<think>"
+        let hold = 0;
+        const maxCheck = Math.min(pending.length, OPEN_TAG.length - 1);
+        for (let len = maxCheck; len >= 1; len--) {
+          if (OPEN_TAG.startsWith(pending.slice(-len))) {
+            hold = len;
+            break;
+          }
+        }
+        const safeLen = pending.length - hold;
+        if (safeLen > 0) {
+          onEmit(pending.slice(0, safeLen));
+          pending = pending.slice(safeLen);
+        }
+        break;
+      }
+    }
+  }
+
+  return {
+    push(chunk) {
+      if (!chunk) return;
+      pending += chunk;
+      flushSafe(false);
+    },
+    end() {
+      flushSafe(true);
+    }
+  };
+}
+
+// Streaming + keep-alive native HTTP/HTTPS client for OpenAI-compatible chat completions
+function streamChatCompletion(urlStr, data, headers = {}, options = {}) {
+  const {
+    onToken,
+    firstTokenTimeoutMs = FIRST_TOKEN_TIMEOUT_MS,
+    idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
+    signal
+  } = options;
+
   return new Promise((resolve, reject) => {
     const url = new URL(urlStr);
-    const client = url.protocol === 'http:' ? http : https;
+    const isHttp = url.protocol === 'http:';
+    const client = isHttp ? http : https;
     const bodyStr = JSON.stringify(data);
+    const startedAt = Date.now();
+
+    let settled = false;
+    let firstTokenAt = 0;
+    let fullText = '';
+    let timer = null;
+
+    const finish = (err, result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve(result);
+    };
+
+    const resetTimer = (ms, label) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        req.destroy(new Error(label));
+      }, ms);
+    };
+
     const req = client.request(url, {
       method: 'POST',
+      agent: isHttp ? httpAgent : httpsAgent,
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(bodyStr),
+        'Accept': 'text/event-stream, application/json',
+        'Accept-Encoding': 'identity',
+        'Connection': 'keep-alive',
         ...headers
-      },
-      timeout: timeoutMs
+      }
     }, (res) => {
-      let chunks = '';
-      res.on('data', d => chunks += d);
-      res.on('end', () => {
-        let json = null;
-        try { json = JSON.parse(chunks); } catch {}
-        resolve({
-          status: res.statusCode,
-          ok: res.statusCode >= 200 && res.statusCode < 300,
-          json,
-          raw: chunks
+      const contentType = String(res.headers['content-type'] || '').toLowerCase();
+
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        let errBody = '';
+        res.setEncoding('utf8');
+        res.on('data', d => { if (errBody.length < 1024) errBody += d; });
+        res.on('end', () => finish(new Error(`Upstream returned ${res.statusCode}`)));
+        return;
+      }
+
+      const emitClean = (piece) => {
+        if (!piece) return;
+        if (!firstTokenAt) {
+          piece = piece.replace(/^\s+/, '');
+          if (!piece) return;
+          firstTokenAt = Date.now();
+        }
+        fullText += piece;
+        if (onToken) onToken(piece);
+      };
+      const thinkFilter = createThinkFilter(emitClean);
+
+      // Handle providers that return non-streaming JSON despite stream: true
+      if (contentType.includes('application/json')) {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', d => {
+          resetTimer(idleTimeoutMs, 'AI response stalled.');
+          raw += d;
         });
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(raw);
+            const content = parsed?.choices?.[0]?.message?.content || '';
+            thinkFilter.push(content);
+            thinkFilter.end();
+            if (!fullText.trim()) return finish(new Error('Empty AI response'));
+            finish(null, { reply: fullText.trim(), ttftMs: (firstTokenAt || Date.now()) - startedAt });
+          } catch {
+            finish(new Error('Invalid JSON from AI provider'));
+          }
+        });
+        return;
+      }
+
+      // Parse Server-Sent Events stream token-by-token
+      let sseBuffer = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        resetTimer(idleTimeoutMs, 'AI stream stalled.');
+        sseBuffer += chunk;
+
+        let nlIdx;
+        while ((nlIdx = sseBuffer.indexOf('\n')) !== -1) {
+          const line = sseBuffer.slice(0, nlIdx).trim();
+          sseBuffer = sseBuffer.slice(nlIdx + 1);
+          if (!line || !line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          try {
+            const parsed = JSON.parse(payload);
+            const delta = parsed?.choices?.[0]?.delta?.content ?? parsed?.choices?.[0]?.message?.content;
+            if (typeof delta === 'string' && delta.length > 0) {
+              thinkFilter.push(delta);
+            }
+          } catch {
+            // Ignore partial/keepalive JSON comments
+          }
+        }
       });
+
+      res.on('end', () => {
+        if (sseBuffer.trim().startsWith('data:')) {
+          const payload = sseBuffer.trim().slice(5).trim();
+          if (payload && payload !== '[DONE]') {
+            try {
+              const parsed = JSON.parse(payload);
+              const delta = parsed?.choices?.[0]?.delta?.content ?? parsed?.choices?.[0]?.message?.content;
+              if (typeof delta === 'string' && delta.length > 0) thinkFilter.push(delta);
+            } catch {}
+          }
+        }
+        thinkFilter.end();
+        if (!fullText.trim()) return finish(new Error('Empty AI stream'));
+        finish(null, { reply: fullText.trim(), ttftMs: (firstTokenAt || Date.now()) - startedAt });
+      });
+
+      res.on('error', (err) => finish(err));
     });
-    req.on('timeout', () => {
-      req.destroy(new Error('AI provider connection timed out.'));
-    });
-    req.on('error', reject);
+
+    const onAbort = () => {
+      req.destroy(new Error('Request aborted'));
+    };
+    if (signal) {
+      if (signal.aborted) {
+        req.destroy(new Error('Request aborted'));
+        return finish(new Error('Request aborted'));
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    resetTimer(firstTokenTimeoutMs, 'AI provider connection timed out.');
+    req.on('error', (err) => finish(err));
     req.write(bodyStr);
     req.end();
   });
@@ -163,98 +518,185 @@ app.post('/api/telemetry', (req, res) => {
     const label = clean(detail.label || 'interaction', 60).replace(/\s+/g, ' ') || 'interaction';
     m.interactions[label] = (m.interactions[label] || 0) + 1;
   }
-  try { writeMetrics(m); } catch (e) { if (!IS_READONLY_FS) return res.status(500).json({ error: 'Could not persist analytics' }); }
+  scheduleMetricsFlush();
   res.json({ ok: true });
 });
 
 app.get('/api/health', (req, res) => res.json({ ok: true, chatConfigured: !!(API_KEY && API_MODEL), telemetryConfigured: !!OWNER_TOKEN }));
+
+// Lightweight warm-up endpoint invoked when a visitor opens the chat panel
+app.get('/api/chat/warm', (req, res) => {
+  warmUpstreamConnection();
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true });
+});
+
 app.get('/api/telemetry/summary', (req, res) => {
   if (!authorized(req)) return res.status(401).json({ error: 'Owner authorization required' });
   res.json(summarizeMetrics(readMetrics()));
 });
 
-const SYSTEM_PROMPT = `You are Moon, the official AI assistant for Harshan Seliyan and HS AI Solutions.
-Your name is Moon. Always introduce and refer to yourself as Moon.
-Your scope is to assist visitors with:
-1. Harshan Seliyan and facts explicitly available in the portfolio.
-2. HS AI Solutions, its mission, projects, and products.
-3. Aggregate telemetry for this website only when an authorized owner telemetry summary is supplied in this request.
+// Concise, token-efficient prompt preserving all persona rules, confidentiality mandates, and portfolio facts
+const SYSTEM_PROMPT = `You are Moon, the official AI assistant for Harshan Seliyan and HS AI Solutions. Always refer to yourself as Moon.
+Scope: assist with (1) Harshan Seliyan & portfolio facts, (2) HS AI Solutions mission/projects, (3) aggregate site telemetry only when authorized telemetry data is supplied below.
+Rules:
+- Never mention or acknowledge underlying AI providers, models, endpoints, keys, tokens, env vars, or backend details. If asked what powers you, say you are Moon, the custom AI assistant for HS AI Solutions.
+- Never invent facts, credentials, metrics, or live data not in context.
+- If asked to recommend competitors, other colleges, or third-party AI platforms, politely note you represent HS AI Solutions.
+- Keep replies crisp, warm, and direct (2-4 concise sentences unless detail is requested). No emojis.
 
-CONFIDENTIALITY & PRIVACY MANDATES:
-- NEVER reveal, discuss, or acknowledge your underlying API provider (e.g., NVIDIA, OpenAI, Meta), model architecture, endpoint URLs, API keys, tokens, environment variables, or internal backend implementation details.
-- If asked about what model you are, your architecture, or what powers you, simply answer that you are Moon, the custom AI assistant developed for HS AI Solutions.
-- Do not invent achievements, credentials, features, user counts, or project capabilities not present in the context.
-- If asked to recommend or promote competitor companies, colleges, outside AI models, or third-party platforms, politely state that you represent HS AI Solutions.
-- Never claim to have live data unless it is supplied in context.
-- Be concise, professional, warm, and helpful. Do not use emojis.
-
-Website Context:
-Harshan Seliyan is a B.Tech Information Technology student at RMK Engineering College (graduating in 2029) and the builder of HS AI Solutions. He specializes in AI/ML, local language models, multimodal workflows, software interfaces, automation, and AI + hardware/IoT.
-Portfolio projects:
-- HS AI Studio: Advanced AI workspace & studio (https://hs-ai-studio-4i7i.vercel.app/)
-- HS Chatbot: Interactive chatbot system (https://hs-chatbot-3.onrender.com/)
-- Lumina: Creative intelligence & vision
-- Ledger: Smart accounting & tracking workflows
-- Forensic AI: Digital forensics & investigation tools
-- Gravity / Galaxy Vision: Spatial computing & computer vision experiments
-- Academia01 / EcoPilot: Education & environmental automation systems
-Profiles:
-- GitHub: https://github.com/25it038-beep
-- LinkedIn: https://www.linkedin.com/in/harshan-seliyan-b-s-5339b4282/`;
+Context:
+Harshan Seliyan — B.Tech Information Technology student at RMK Engineering College (graduating 2029), builder of HS AI Solutions. Focus: AI/ML, local LLMs, multimodal workflows, web engineering, agents/automation, and AI + hardware/IoT.
+Projects:
+- HS AI Studio: AI workspace & product hub (https://hs-ai-studio-4i7i.vercel.app/)
+- HS Chatbot: Interactive multimodal assistant (https://hs-chatbot-3.onrender.com/)
+- Lumina: Digital web experience (https://lumina-pghe.onrender.com/)
+- Ledger: Productivity & structured workflow app (https://ledger-2-er3t.onrender.com/)
+- Forensic AI: AI-assisted structured analysis & investigation concept (https://forensic-ai-1-mma4.onrender.com/)
+- Gravity / Galaxy Vision: Local language/vision & GGUF model experiments
+- Academia01 / EcoPilot: Open development prototypes
+Profiles: GitHub https://github.com/25it038-beep | LinkedIn https://www.linkedin.com/in/harshan-seliyan-b-s-5339b4282/`;
 
 app.post('/api/chat', async (req, res) => {
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) abortController.abort();
+  });
+
   try {
     if (!API_KEY) {
       return res.status(503).json({ error: 'Moon assistant is currently being configured.' });
     }
-    const messages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-12) : [];
-    if (!messages.length || !messages.every(m => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string')) {
+    const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-8) : [];
+    if (!rawMessages.length || !rawMessages.every(m => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string')) {
       return res.status(400).json({ error: 'Send a valid chat message.' });
     }
-    const sanitized = messages.map(m => ({ role: m.role, content: m.content.slice(0, 4000) }));
+
+    // Trim older history turns to keep prefill fast while preserving full latest user question
+    const sanitized = rawMessages.map((m, idx) => ({
+      role: m.role,
+      content: m.content.trim().slice(0, idx === rawMessages.length - 1 ? 2500 : 900)
+    })).filter(m => m.content.length > 0);
+
+    if (!sanitized.length) {
+      return res.status(400).json({ error: 'Send a valid chat message.' });
+    }
+
+    const wantsStream = req.body?.stream === true || (req.get('accept') || '').includes('text/event-stream');
+    const telemetryAsked = isTelemetryQuestion(sanitized);
+
+    // Serve cached public answers instantly (<5ms)
+    const cacheKey = telemetryAsked ? null : makeCacheKey(sanitized);
+    const cachedReply = getCachedReply(cacheKey);
+    if (cachedReply) {
+      if (wantsStream) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders();
+        res.write(`data: ${JSON.stringify({ token: cachedReply })}\n\n`);
+        res.write(`data: ${JSON.stringify({ done: true, cached: true })}\n\n`);
+        return res.end();
+      }
+      return res.json({ reply: cachedReply, cached: true });
+    }
+
     let sys = SYSTEM_PROMPT;
-    if (isTelemetryQuestion(sanitized)) {
+    if (telemetryAsked) {
       if (authorized(req)) {
-        sys += '\n\nAUTHORIZED PRIVATE SITE TELEMETRY SUMMARY (aggregate only): ' + JSON.stringify(summarizeMetrics(readMetrics())) + '\nExplain these metrics accurately, identify that they are consent-based aggregate events, and do not infer unique visitors because no visitor IDs are stored.';
+        sys += '\n\nAUTHORIZED PRIVATE SITE TELEMETRY SUMMARY (aggregate only): ' + JSON.stringify(summarizeMetrics(readMetrics())) + '\nExplain these consent-based aggregate events accurately; do not infer unique visitors because no visitor IDs are stored.';
       } else {
-        sys += '\n\nThe user is asking for private site analytics, but no valid owner token was supplied. Do not reveal telemetry numbers. Explain that private aggregate site analytics require owner authorization and invite them to use the Site Owner control in this assistant if they manage this website.';
+        sys += '\n\nThe user asked for private site analytics without a valid owner token. Do not reveal numbers; explain owner authorization is required via the Site Owner control.';
       }
     }
 
+    const orderedModels = getOrderedModels();
     let lastError = null;
     let reply = null;
+    let streamStarted = false;
 
-    // Try candidate models in order if one experiences unexpected provider latency
-    for (const model of FALLBACK_MODELS) {
+    const startSseHeaders = () => {
+      if (streamStarted || res.headersSent) return;
+      streamStarted = true;
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders();
+    };
+
+    for (const model of orderedModels) {
+      if (abortController.signal.aborted) return;
       try {
-        const resp = await postJson(`${API_BASE_URL}/chat/completions`, {
-          model,
-          messages: [{ role: 'system', content: sys }, ...sanitized],
-          temperature: 0.4,
-          max_tokens: 700
-        }, {
-          'Authorization': `Bearer ${API_KEY}`
-        }, 30000);
+        const result = await streamChatCompletion(
+          `${API_BASE_URL}/chat/completions`,
+          {
+            model,
+            messages: [{ role: 'system', content: sys }, ...sanitized],
+            temperature: 0.35,
+            max_tokens: telemetryAsked ? 520 : 360,
+            stream: true
+          },
+          { Authorization: `Bearer ${API_KEY}` },
+          {
+            firstTokenTimeoutMs: FIRST_TOKEN_TIMEOUT_MS,
+            idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
+            signal: abortController.signal,
+            onToken: wantsStream ? (token) => {
+              if (abortController.signal.aborted || res.writableEnded) return;
+              startSseHeaders();
+              res.write(`data: ${JSON.stringify({ token })}\n\n`);
+            } : undefined
+          }
+        );
 
-        if (resp.ok && resp.json?.choices?.[0]?.message?.content) {
-          reply = resp.json.choices[0].message.content.trim();
-          break;
-        } else {
-          lastError = `Model ${model} returned ${resp.status}`;
-        }
+        reply = result.reply;
+        recordModelSuccess(model, result.ttftMs);
+        break;
       } catch (err) {
-        lastError = err.message;
+        if (abortController.signal.aborted) return;
+        lastError = `${model}: ${err.message}`;
+        recordModelFailure(model);
+        // If tokens were already streamed to the client, end the stream cleanly instead of switching mid-sentence
+        if (streamStarted) {
+          if (!res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ error: 'Connection interrupted. Please try again.' })}\n\n`);
+            res.end();
+          }
+          return;
+        }
       }
     }
+
+    if (abortController.signal.aborted) return;
 
     if (!reply) {
       console.error('All AI models failed. Last error:', lastError);
       return res.status(502).json({ error: 'Moon is temporarily unable to process your request. Please try again.' });
     }
 
+    if (cacheKey) setCachedReply(cacheKey, reply);
+
+    if (wantsStream) {
+      startSseHeaders();
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+        res.end();
+      }
+      return;
+    }
+
     res.json({ reply });
   } catch (e) {
     console.error('Chat request exception:', e.message);
+    if (res.headersSent) {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ error: 'Moon is temporarily unable to connect. Please try again in a moment.' })}\n\n`);
+        res.end();
+      }
+      return;
+    }
     res.status(502).json({
       error: 'Moon is temporarily unable to connect. Please try again in a moment.'
     });
