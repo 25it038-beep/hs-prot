@@ -168,6 +168,24 @@ window.addEventListener('pointermove',e=>{if(glow){glow.style.left=e.clientX+'px
    input.value='';typing.classList.add('show');
    const controller=new AbortController();activeController=controller;setGenerating(true);
    let bubble=null, answer='';
+   const parseSseLine=(line)=>{
+     if(!line.startsWith('data:'))return;
+     const raw=line.slice(5).trim();if(!raw||raw==='[DONE]')return;
+     let evt=null;try{evt=JSON.parse(raw)}catch{return}
+     if(evt.error)throw new Error(evt.error);
+     if(typeof evt.token==='string'&&evt.token.length){
+       if(!bubble){typing.classList.remove('show');bubble=addMsg('assistant','');bubble.el.classList.add('streaming')}
+       answer+=evt.token;bubble.textNode.appendData(evt.token);scrollToBottom();
+     }
+   };
+   const fetchJsonFallback=async(token)=>{
+     const headers={'Content-Type':'application/json','Accept':'application/json'};
+     if(token)headers['x-telemetry-admin-token']=token;
+     const r=await fetch(apiUrl('/api/chat'),{method:'POST',headers,body:JSON.stringify({messages:history.slice(-8),stream:false}),signal:controller.signal});
+     let d={};try{d=await r.json()}catch{}
+     if(!r.ok)throw new Error(d.error||`Assistant service returned ${r.status}.`);
+     return (d.reply||'').trim();
+   };
    try{
      const headers={'Content-Type':'application/json','Accept':'text/event-stream, application/json'};
      const token=sessionStorage.getItem('hs_telemetry_token');if(token)headers['x-telemetry-admin-token']=token;
@@ -176,32 +194,38 @@ window.addEventListener('pointermove',e=>{if(glow){glow.style.left=e.clientX+'px
      if(!res.ok){let data={};try{data=await res.json()}catch{}throw new Error(data.error||`Assistant service returned ${res.status}.`)}
      if(ct.includes('text/event-stream')&&res.body){
        const reader=res.body.getReader();const decoder=new TextDecoder();let buf='';
-       const handleEvent=(line)=>{
-         if(!line.startsWith('data:'))return;
-         const raw=line.slice(5).trim();if(!raw||raw==='[DONE]')return;
-         let evt=null;try{evt=JSON.parse(raw)}catch{return}
-         if(evt.error)throw new Error(evt.error);
-         if(typeof evt.token==='string'&&evt.token.length){
-           if(!bubble){typing.classList.remove('show');bubble=addMsg('assistant','');bubble.el.classList.add('streaming')}
-           answer+=evt.token;bubble.textNode.appendData(evt.token);scrollToBottom();
-         }
-       };
        while(true){
          const {value,done}=await reader.read();
          if(done)break;
          buf+=decoder.decode(value,{stream:true});
          let idx;
-         while((idx=buf.indexOf('\n'))!==-1){const line=buf.slice(0,idx).trim();buf=buf.slice(idx+1);if(line)handleEvent(line)}
+         while((idx=buf.indexOf('\n'))!==-1){const line=buf.slice(0,idx).trim();buf=buf.slice(idx+1);if(line)parseSseLine(line)}
        }
        buf+=decoder.decode();
-       if(buf.trim())handleEvent(buf.trim());
+       if(buf.trim())parseSseLine(buf.trim());
        if(bubble)bubble.el.classList.remove('streaming');
+       if(!answer.trim()){
+         answer=await fetchJsonFallback(token);
+         if(answer)addMsg('assistant',answer);
+       }
        if(!answer.trim())throw new Error('I could not produce a response. Please try again.');
        history.push({role:'assistant',content:answer.trim()});
      }else{
-       let data={};try{data=await res.json()}catch{}
-       answer=(data.reply||'').trim()||'I could not produce a response. Please try again.';
-       addMsg('assistant',answer);history.push({role:'assistant',content:answer});
+       const rawText=await res.text();
+       let data=null;try{data=JSON.parse(rawText)}catch{}
+       if(data&&typeof data.reply==='string'&&data.reply.trim()){
+         answer=data.reply.trim();
+         addMsg('assistant',answer);
+       }else if(rawText.includes('data:')){
+         rawText.split('\n').forEach(l=>{const t=l.trim();if(t)parseSseLine(t)});
+         if(bubble)bubble.el.classList.remove('streaming');
+       }
+       if(!answer.trim()){
+         answer=await fetchJsonFallback(token);
+         if(answer)addMsg('assistant',answer);
+       }
+       if(!answer.trim())throw new Error('I could not produce a response. Please try again.');
+       history.push({role:'assistant',content:answer.trim()});
      }
      if(history.length>8)history.splice(0,history.length-8);
    }catch(err){

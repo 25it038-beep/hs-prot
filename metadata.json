@@ -1,0 +1,8 @@
+{
+  "name": "Harshan Seliyan — HS AI Solutions",
+  "description": "Harshan Seliyan — HS AI Solutions portfolio featuring the Moon AI assistant and privacy-aware aggregate site telemetry.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

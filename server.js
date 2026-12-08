@@ -2,31 +2,112 @@ require('dotenv').config();
 const express = require('express');
 const helmet = require('helmet');
 const crypto = require('crypto');
+const dns = require('dns');
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const http = require('http');
+const zlib = require('zlib');
+const { GoogleGenAI, ThinkingLevel } = require('@google/genai');
+
+function cleanEnv(val) {
+  return String(val || '').trim().replace(/^["'`]+|["'`]+$/g, '').trim();
+}
+
+function cleanKey(val) {
+  return cleanEnv(val).replace(/^Bearer\s+/i, '').trim();
+}
+
+function isPlaceholderKey(val) {
+  if (!val || val.length < 12) return true;
+  return /^(your[_-]?|my[_-]?|replace[_-]?|placeholder|changeme|example|test[_-]?key|xxx+)/i.test(val);
+}
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const ROOT = __dirname;
 const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
 const TELEMETRY_FILE = path.join(DATA_DIR, 'telemetry.json');
-const API_BASE_URL = (process.env.API_BASE_URL || 'https://integrate.api.nvidia.com/v1').replace(/\/$/, '');
-const API_KEY = process.env.API_KEY || '';
-const API_MODEL = process.env.API_MODEL || 'minimaxai/minimax-m3.1-flash';
+
+const RAW_NVIDIA_KEY = cleanKey(process.env.NVIDIA_API_KEY);
+const RAW_API_KEY = cleanKey(process.env.API_KEY);
+const RAW_GEMINI_KEY = cleanKey(process.env.GEMINI_API_KEY);
+const EXPLICIT_BASE_URL = cleanEnv(process.env.NVIDIA_URL || process.env.API_BASE_URL).replace(/\/$/, '');
+const VALID_RAW_API_KEY = !isPlaceholderKey(RAW_NVIDIA_KEY)
+  ? RAW_NVIDIA_KEY
+  : (!isPlaceholderKey(RAW_API_KEY) ? RAW_API_KEY : '');
+const VALID_RAW_GEMINI_KEY = isPlaceholderKey(RAW_GEMINI_KEY) ? '' : RAW_GEMINI_KEY;
+
+const API_KEY_IS_GEMINI = /^AIza/i.test(VALID_RAW_API_KEY);
+const API_KEY_IS_GROQ = /^gsk_/i.test(VALID_RAW_API_KEY);
+const API_KEY_IS_OPENROUTER = /^sk-or-/i.test(VALID_RAW_API_KEY);
+const API_KEY_IS_OPENAI = /^sk-(?!or-)/i.test(VALID_RAW_API_KEY);
+const API_KEY_IS_NVIDIA = /^nvapi-/i.test(VALID_RAW_API_KEY);
+const API_KEY_IS_JWT = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(VALID_RAW_API_KEY);
+
+const INFERRED_BASE_URL = EXPLICIT_BASE_URL || (
+  API_KEY_IS_GROQ ? 'https://api.groq.com/openai/v1'
+    : API_KEY_IS_OPENROUTER ? 'https://openrouter.ai/api/v1'
+    : API_KEY_IS_OPENAI ? 'https://api.openai.com/v1'
+    : 'https://integrate.api.nvidia.com/v1'
+);
+const API_BASE_URL = INFERRED_BASE_URL.replace(/\/chat\/completions$/i, '').replace(/\/$/, '');
+const API_CHAT_URL = /\/chat\/completions$/i.test(INFERRED_BASE_URL)
+  ? INFERRED_BASE_URL
+  : `${API_BASE_URL}/chat/completions`;
 const IS_NVIDIA_API = /nvidia\.com/i.test(API_BASE_URL);
-const CUSTOM_FALLBACKS = (process.env.API_FALLBACK_MODELS || '')
+
+// Avoid sending mismatched or malformed non-NVIDIA keys to integrate.api.nvidia.com (which always returns 401)
+const API_KEY = (API_KEY_IS_GEMINI && IS_NVIDIA_API)
+  ? ''
+  : (IS_NVIDIA_API && VALID_RAW_API_KEY && !API_KEY_IS_NVIDIA && !API_KEY_IS_JWT)
+    ? ''
+    : VALID_RAW_API_KEY;
+
+const GEMINI_API_KEY = /^AIza/i.test(VALID_RAW_GEMINI_KEY)
+  ? VALID_RAW_GEMINI_KEY
+  : (API_KEY_IS_GEMINI ? VALID_RAW_API_KEY : '');
+
+const EXPLICIT_MODEL = cleanEnv(process.env.API_MODEL);
+const API_MODEL = EXPLICIT_MODEL || (
+  API_KEY_IS_GROQ ? 'llama-3.1-8b-instant'
+    : API_KEY_IS_OPENAI ? 'gpt-4o-mini'
+    : 'minimaxai/minimax-m3.1-flash'
+);
+const RETIRED_NVIDIA_MODELS = new Set([
+  'meta/llama-3.2-11b-vision-instruct',
+  'meta/llama-3.1-8b-instruct',
+  'meta/llama-3.3-70b-instruct',
+  'nvidia/llama-3.1-nemotron-nano-8b-v1'
+]);
+const CUSTOM_FALLBACKS = cleanEnv(process.env.API_FALLBACK_MODELS)
   .split(',')
   .map(s => s.trim())
   .filter(Boolean);
-const DEFAULT_FALLBACKS = IS_NVIDIA_API
-  ? ['minimaxai/minimax-m3.1-flash', 'meta/llama-3.1-8b-instruct', 'meta/llama-3.2-11b-vision-instruct']
-  : [];
-const FALLBACK_MODELS = [API_MODEL, ...CUSTOM_FALLBACKS, ...DEFAULT_FALLBACKS]
-  .filter((v, i, a) => v && a.indexOf(v) === i);
-const OWNER_TOKEN = process.env.TELEMETRY_ADMIN_TOKEN || '';
-const SITE_ORIGIN = process.env.SITE_ORIGIN || '';
+const DEFAULT_FALLBACKS = IS_NVIDIA_API ? ['minimaxai/minimax-m3.1-flash'] : [];
+const PRIMARY_MODELS = IS_NVIDIA_API && RETIRED_NVIDIA_MODELS.has(API_MODEL)
+  ? [...CUSTOM_FALLBACKS, ...DEFAULT_FALLBACKS]
+  : [API_MODEL, ...CUSTOM_FALLBACKS, ...DEFAULT_FALLBACKS];
+const FALLBACK_MODELS = PRIMARY_MODELS.filter((v, i, a) => v && a.indexOf(v) === i);
+const OWNER_TOKEN = cleanEnv(process.env.TELEMETRY_ADMIN_TOKEN);
+const SITE_ORIGIN = cleanEnv(process.env.SITE_ORIGIN);
+
+const geminiClient = GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build'
+        }
+      }
+    })
+  : null;
+
+const GEMINI_FAST_MODELS = [
+  { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW }
+];
+let customProviderCooldownUntil = 0;
 
 // Persistent keep-alive connection pools eliminate repeated TCP + TLS handshakes
 const httpsAgent = new https.Agent({
@@ -45,8 +126,8 @@ const httpAgent = new http.Agent({
 // Adaptive model health tracker to bypass temporarily stalled models
 const modelHealth = new Map();
 const MODEL_COOLDOWN_MS = 45000;
-const FIRST_TOKEN_TIMEOUT_MS = 8500;
-const STREAM_IDLE_TIMEOUT_MS = 18000;
+const FIRST_TOKEN_TIMEOUT_MS = 18000;
+const STREAM_IDLE_TIMEOUT_MS = 25000;
 
 function getOrderedModels() {
   const now = Date.now();
@@ -105,7 +186,6 @@ function getCachedReply(key) {
     RESPONSE_CACHE.delete(key);
     return null;
   }
-  // Refresh LRU recency
   RESPONSE_CACHE.delete(key);
   RESPONSE_CACHE.set(key, entry);
   return entry.reply;
@@ -120,7 +200,7 @@ function setCachedReply(key, reply) {
   RESPONSE_CACHE.set(key, { reply, expiresAt: Date.now() + CACHE_TTL_MS });
 }
 
-// Lightweight upstream TLS pre-warm with rate limit (max once per 30s)
+// Lightweight DNS pre-resolve with rate limit (max once per 30s) without dirtying keep-alive pools
 let lastWarmAt = 0;
 function warmUpstreamConnection() {
   const now = Date.now();
@@ -129,22 +209,7 @@ function warmUpstreamConnection() {
   try {
     const url = new URL(API_BASE_URL);
     if (!['http:', 'https:'].includes(url.protocol)) return;
-    const isHttp = url.protocol === 'http:';
-    const client = isHttp ? http : https;
-    const req = client.request({
-      protocol: url.protocol,
-      hostname: url.hostname,
-      port: url.port || (isHttp ? 80 : 443),
-      path: '/',
-      method: 'HEAD',
-      agent: isHttp ? httpAgent : httpsAgent,
-      timeout: 3000
-    }, (res) => {
-      res.resume();
-    });
-    req.on('timeout', () => req.destroy());
-    req.on('error', () => {});
-    req.end();
+    dns.lookup(url.hostname, () => {});
   } catch {}
 }
 
@@ -164,6 +229,7 @@ app.use((req, res, next) => {
     norm.endsWith('package-lock.json') ||
     norm.endsWith('bun.lock') ||
     norm.endsWith('vercel.json') ||
+    norm.endsWith('metadata.json') ||
     norm.includes('/data/')
   ) {
     return res.status(404).send('Not Found');
@@ -272,6 +338,32 @@ function summarizeMetrics(m) {
   };
 }
 
+// Extract text cleanly from string or structured content arrays across OpenAI-compatible providers
+function extractContentText(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value
+      .map(part => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part.text === 'string') return part.text;
+        return '';
+      })
+      .join('');
+  }
+  return '';
+}
+
+function extractDeltaFromParsed(parsed) {
+  const choice = parsed?.choices?.[0];
+  if (!choice) return '';
+  const deltaText = extractContentText(choice?.delta?.content);
+  if (deltaText) return deltaText;
+  const msgText = extractContentText(choice?.message?.content);
+  if (msgText) return msgText;
+  if (typeof choice?.text === 'string') return choice.text;
+  return '';
+}
+
 // Filters <think>...</think> blocks cleanly even when split across streaming chunks
 function createThinkFilter(onEmit) {
   let inThink = false;
@@ -307,7 +399,6 @@ function createThinkFilter(onEmit) {
           pending = '';
           break;
         }
-        // Hold trailing characters only if they could be the start of "<think>"
         let hold = 0;
         const maxCheck = Math.min(pending.length, OPEN_TAG.length - 1);
         for (let len = maxCheck; len >= 1; len--) {
@@ -338,13 +429,34 @@ function createThinkFilter(onEmit) {
   };
 }
 
+function decodeResponseStream(res) {
+  const enc = String(res.headers['content-encoding'] || '').toLowerCase().trim();
+  if (enc === 'gzip' || enc === 'x-gzip') {
+    const gunzip = zlib.createGunzip({ flush: zlib.constants.Z_SYNC_FLUSH });
+    res.pipe(gunzip);
+    return gunzip;
+  }
+  if (enc === 'deflate') {
+    const inflate = zlib.createInflate({ flush: zlib.constants.Z_SYNC_FLUSH });
+    res.pipe(inflate);
+    return inflate;
+  }
+  if (enc === 'br' && typeof zlib.createBrotliDecompress === 'function') {
+    const brotli = zlib.createBrotliDecompress();
+    res.pipe(brotli);
+    return brotli;
+  }
+  return res;
+}
+
 // Streaming + keep-alive native HTTP/HTTPS client for OpenAI-compatible chat completions
-function streamChatCompletion(urlStr, data, headers = {}, options = {}) {
+function executeChatRequest(urlStr, data, headers = {}, options = {}) {
   const {
     onToken,
     firstTokenTimeoutMs = FIRST_TOKEN_TIMEOUT_MS,
     idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
-    signal
+    signal,
+    useAgent = true
   } = options;
 
   return new Promise((resolve, reject) => {
@@ -353,6 +465,7 @@ function streamChatCompletion(urlStr, data, headers = {}, options = {}) {
     const client = isHttp ? http : https;
     const bodyStr = JSON.stringify(data);
     const startedAt = Date.now();
+    const isStreamRequest = data.stream === true;
 
     let settled = false;
     let firstTokenAt = 0;
@@ -375,25 +488,27 @@ function streamChatCompletion(urlStr, data, headers = {}, options = {}) {
       }, ms);
     };
 
+    const reqHeaders = {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(bodyStr),
+      'Accept': isStreamRequest ? 'text/event-stream, application/json' : 'application/json',
+      ...headers
+    };
+
     const req = client.request(url, {
       method: 'POST',
-      agent: isHttp ? httpAgent : httpsAgent,
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(bodyStr),
-        'Accept': 'text/event-stream, application/json',
-        'Accept-Encoding': 'identity',
-        'Connection': 'keep-alive',
-        ...headers
-      }
+      agent: useAgent ? (isHttp ? httpAgent : httpsAgent) : undefined,
+      headers: reqHeaders
     }, (res) => {
       const contentType = String(res.headers['content-type'] || '').toLowerCase();
+      const stream = decodeResponseStream(res);
 
       if (res.statusCode < 200 || res.statusCode >= 300) {
         let errBody = '';
-        res.setEncoding('utf8');
-        res.on('data', d => { if (errBody.length < 1024) errBody += d; });
-        res.on('end', () => finish(new Error(`Upstream returned ${res.statusCode}`)));
+        stream.setEncoding('utf8');
+        stream.on('data', d => { if (errBody.length < 400) errBody += d; });
+        stream.on('end', () => finish(new Error(`Upstream returned ${res.statusCode}: ${errBody.replace(/\s+/g, ' ').slice(0, 300)}`)));
+        stream.on('error', () => finish(new Error(`Upstream returned ${res.statusCode}`)));
         return;
       }
 
@@ -409,36 +524,54 @@ function streamChatCompletion(urlStr, data, headers = {}, options = {}) {
       };
       const thinkFilter = createThinkFilter(emitClean);
 
-      // Handle providers that return non-streaming JSON despite stream: true
-      if (contentType.includes('application/json')) {
+      const handleJsonBody = (raw) => {
+        try {
+          const parsed = JSON.parse(raw);
+          const content = extractDeltaFromParsed(parsed);
+          thinkFilter.push(content);
+          thinkFilter.end();
+          if (!fullText.trim()) return finish(new Error('Empty AI response'));
+          finish(null, { reply: fullText.trim(), ttftMs: (firstTokenAt || Date.now()) - startedAt });
+        } catch {
+          finish(new Error('Invalid JSON from AI provider'));
+        }
+      };
+
+      // Handle non-streaming JSON responses directly
+      if (!isStreamRequest || contentType.includes('application/json')) {
         let raw = '';
-        res.setEncoding('utf8');
-        res.on('data', d => {
+        stream.setEncoding('utf8');
+        stream.on('data', d => {
           resetTimer(idleTimeoutMs, 'AI response stalled.');
           raw += d;
         });
-        res.on('end', () => {
-          try {
-            const parsed = JSON.parse(raw);
-            const content = parsed?.choices?.[0]?.message?.content || '';
-            thinkFilter.push(content);
-            thinkFilter.end();
-            if (!fullText.trim()) return finish(new Error('Empty AI response'));
-            finish(null, { reply: fullText.trim(), ttftMs: (firstTokenAt || Date.now()) - startedAt });
-          } catch {
-            finish(new Error('Invalid JSON from AI provider'));
-          }
-        });
+        stream.on('end', () => handleJsonBody(raw));
+        stream.on('error', (err) => finish(err));
         return;
       }
 
-      // Parse Server-Sent Events stream token-by-token
+      // Parse Server-Sent Events stream token-by-token (also tolerates plain JSON fallback)
       let sseBuffer = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => {
-        resetTimer(idleTimeoutMs, 'AI stream stalled.');
-        sseBuffer += chunk;
+      let rawFallback = '';
+      let detectedJson = false;
+      let sawFirstChunk = false;
 
+      stream.setEncoding('utf8');
+      stream.on('data', (chunk) => {
+        resetTimer(idleTimeoutMs, 'AI stream stalled.');
+        if (!sawFirstChunk) {
+          sawFirstChunk = true;
+          const trimmedStart = chunk.trimStart();
+          if (trimmedStart.startsWith('{')) {
+            detectedJson = true;
+          }
+        }
+        if (detectedJson) {
+          rawFallback += chunk;
+          return;
+        }
+
+        sseBuffer += chunk;
         let nlIdx;
         while ((nlIdx = sseBuffer.indexOf('\n')) !== -1) {
           const line = sseBuffer.slice(0, nlIdx).trim();
@@ -448,33 +581,35 @@ function streamChatCompletion(urlStr, data, headers = {}, options = {}) {
           if (!payload || payload === '[DONE]') continue;
           try {
             const parsed = JSON.parse(payload);
-            const delta = parsed?.choices?.[0]?.delta?.content ?? parsed?.choices?.[0]?.message?.content;
-            if (typeof delta === 'string' && delta.length > 0) {
-              thinkFilter.push(delta);
-            }
+            const delta = extractDeltaFromParsed(parsed);
+            if (delta) thinkFilter.push(delta);
           } catch {
             // Ignore partial/keepalive JSON comments
           }
         }
       });
 
-      res.on('end', () => {
-        if (sseBuffer.trim().startsWith('data:')) {
-          const payload = sseBuffer.trim().slice(5).trim();
+      stream.on('end', () => {
+        if (detectedJson) return handleJsonBody(rawFallback);
+        const tail = sseBuffer.trim();
+        if (tail.startsWith('data:')) {
+          const payload = tail.slice(5).trim();
           if (payload && payload !== '[DONE]') {
             try {
               const parsed = JSON.parse(payload);
-              const delta = parsed?.choices?.[0]?.delta?.content ?? parsed?.choices?.[0]?.message?.content;
-              if (typeof delta === 'string' && delta.length > 0) thinkFilter.push(delta);
+              const delta = extractDeltaFromParsed(parsed);
+              if (delta) thinkFilter.push(delta);
             } catch {}
           }
+        } else if (tail.startsWith('{') && !fullText) {
+          return handleJsonBody(tail);
         }
         thinkFilter.end();
         if (!fullText.trim()) return finish(new Error('Empty AI stream'));
         finish(null, { reply: fullText.trim(), ttftMs: (firstTokenAt || Date.now()) - startedAt });
       });
 
-      res.on('error', (err) => finish(err));
+      stream.on('error', (err) => finish(err));
     });
 
     const onAbort = () => {
@@ -493,6 +628,19 @@ function streamChatCompletion(urlStr, data, headers = {}, options = {}) {
     req.write(bodyStr);
     req.end();
   });
+}
+
+// Retries once without keep-alive pool if a stale pooled socket resets before any token arrives
+async function streamChatCompletion(urlStr, data, headers, options) {
+  try {
+    return await executeChatRequest(urlStr, data, headers, { ...options, useAgent: true });
+  } catch (err) {
+    const isStaleSocket = err && (err.code === 'ECONNRESET' || /socket hang up/i.test(err.message || ''));
+    if (isStaleSocket && !options?.signal?.aborted) {
+      return executeChatRequest(urlStr, data, headers, { ...options, useAgent: false });
+    }
+    throw err;
+  }
 }
 
 // Privacy-aware, opt-in, aggregate telemetry.
@@ -522,7 +670,7 @@ app.post('/api/telemetry', (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/health', (req, res) => res.json({ ok: true, chatConfigured: !!(API_KEY && API_MODEL), telemetryConfigured: !!OWNER_TOKEN }));
+app.get('/api/health', (req, res) => res.json({ ok: true, chatConfigured: !!((API_KEY && API_MODEL) || GEMINI_API_KEY), telemetryConfigured: !!OWNER_TOKEN }));
 
 // Lightweight warm-up endpoint invoked when a visitor opens the chat panel
 app.get('/api/chat/warm', (req, res) => {
@@ -530,6 +678,52 @@ app.get('/api/chat/warm', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json({ ok: true });
 });
+
+async function streamGeminiReply(sys, sanitized, { onToken, signal }) {
+  if (!geminiClient) throw new Error('Gemini fallback unavailable');
+  const contents = sanitized.map(m => ({
+    role: m.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: m.content }]
+  }));
+
+  let lastErr = null;
+  for (const candidate of GEMINI_FAST_MODELS) {
+    if (signal?.aborted) throw new Error('Request aborted');
+    let fullText = '';
+    let emitted = false;
+    try {
+      const responseStream = await geminiClient.models.generateContentStream({
+        model: candidate.model,
+        contents,
+        config: {
+          systemInstruction: sys,
+          thinkingConfig: { thinkingLevel: candidate.thinkingLevel }
+        }
+      });
+
+      for await (const chunk of responseStream) {
+        if (signal?.aborted) throw new Error('Request aborted');
+        let piece = chunk.text || '';
+        if (!piece) continue;
+        if (!emitted) {
+          piece = piece.replace(/^\s+/, '');
+          if (!piece) continue;
+          emitted = true;
+        }
+        fullText += piece;
+        if (onToken) onToken(piece);
+      }
+
+      if (fullText.trim()) return fullText.trim();
+      lastErr = new Error(`Empty response from ${candidate.model}`);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (emitted) throw err;
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('Gemini fallback failed');
+}
 
 app.get('/api/telemetry/summary', (req, res) => {
   if (!authorized(req)) return res.status(401).json({ error: 'Owner authorization required' });
@@ -564,8 +758,8 @@ app.post('/api/chat', async (req, res) => {
   });
 
   try {
-    if (!API_KEY) {
-      return res.status(503).json({ error: 'Moon assistant is currently being configured.' });
+    if (!API_KEY && !geminiClient) {
+      return res.status(503).json({ error: 'Moon assistant needs a valid API key configured in Settings > Secrets.' });
     }
     const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-8) : [];
     if (!rawMessages.length || !rawMessages.every(m => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string')) {
@@ -626,39 +820,84 @@ app.post('/api/chat', async (req, res) => {
       res.flushHeaders();
     };
 
-    for (const model of orderedModels) {
-      if (abortController.signal.aborted) return;
-      try {
-        const result = await streamChatCompletion(
-          `${API_BASE_URL}/chat/completions`,
-          {
-            model,
-            messages: [{ role: 'system', content: sys }, ...sanitized],
-            temperature: 0.35,
-            max_tokens: telemetryAsked ? 520 : 360,
-            stream: true
-          },
-          { Authorization: `Bearer ${API_KEY}` },
-          {
-            firstTokenTimeoutMs: FIRST_TOKEN_TIMEOUT_MS,
-            idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
-            signal: abortController.signal,
-            onToken: wantsStream ? (token) => {
-              if (abortController.signal.aborted || res.writableEnded) return;
-              startSseHeaders();
-              res.write(`data: ${JSON.stringify({ token })}\n\n`);
-            } : undefined
-          }
-        );
+    const emitToken = wantsStream ? (token) => {
+      if (abortController.signal.aborted || res.writableEnded) return;
+      startSseHeaders();
+      res.write(`data: ${JSON.stringify({ token })}\n\n`);
+    } : undefined;
 
-        reply = result.reply;
-        recordModelSuccess(model, result.ttftMs);
-        break;
+    const shouldTryCustom = Boolean(API_KEY) && (!geminiClient || Date.now() >= customProviderCooldownUntil);
+    if (shouldTryCustom) {
+      let authFailed = false;
+      for (const model of orderedModels) {
+        if (abortController.signal.aborted) return;
+
+        // Try streaming first for instant TTFT; if upstream rejects or returns empty before any token, fall back to standard JSON request
+        const modes = wantsStream ? [true, false] : [false];
+        let modelSucceeded = false;
+
+        for (const useStream of modes) {
+          if (abortController.signal.aborted) return;
+          try {
+            const result = await streamChatCompletion(
+              API_CHAT_URL,
+              {
+                model,
+                messages: [{ role: 'system', content: sys }, ...sanitized],
+                temperature: 0.35,
+                max_tokens: 1024,
+                ...(useStream ? { stream: true } : {})
+              },
+              { Authorization: `Bearer ${API_KEY}` },
+              {
+                firstTokenTimeoutMs: FIRST_TOKEN_TIMEOUT_MS,
+                idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
+                signal: abortController.signal,
+                onToken: emitToken
+              }
+            );
+
+            reply = result.reply;
+            recordModelSuccess(model, result.ttftMs);
+            customProviderCooldownUntil = 0;
+            modelSucceeded = true;
+            break;
+          } catch (err) {
+            if (abortController.signal.aborted) return;
+            lastError = `${model} (${useStream ? 'stream' : 'json'}): ${err.message}`;
+            if (/Upstream returned (401|403)\b/.test(err.message)) {
+              authFailed = true;
+              break;
+            }
+            if (streamStarted) {
+              if (!res.writableEnded) {
+                res.write(`data: ${JSON.stringify({ error: 'Connection interrupted. Please try again.' })}\n\n`);
+                res.end();
+              }
+              return;
+            }
+          }
+        }
+
+        if (modelSucceeded) break;
+        recordModelFailure(model);
+        if (authFailed) break;
+      }
+
+      if (!reply && geminiClient && (authFailed || /Upstream returned (401|403|404|410)\b/.test(String(lastError || '')))) {
+        customProviderCooldownUntil = Date.now() + 120000;
+      }
+    }
+
+    if (!reply && geminiClient && !abortController.signal.aborted && !streamStarted) {
+      try {
+        reply = await streamGeminiReply(sys, sanitized, {
+          onToken: emitToken,
+          signal: abortController.signal
+        });
       } catch (err) {
         if (abortController.signal.aborted) return;
-        lastError = `${model}: ${err.message}`;
-        recordModelFailure(model);
-        // If tokens were already streamed to the client, end the stream cleanly instead of switching mid-sentence
+        lastError = `fallback: ${err.message}`;
         if (streamStarted) {
           if (!res.writableEnded) {
             res.write(`data: ${JSON.stringify({ error: 'Connection interrupted. Please try again.' })}\n\n`);
@@ -672,8 +911,17 @@ app.post('/api/chat', async (req, res) => {
     if (abortController.signal.aborted) return;
 
     if (!reply) {
-      console.error('All AI models failed. Last error:', lastError);
-      return res.status(502).json({ error: 'Moon is temporarily unable to process your request. Please try again.' });
+      const isAuthErr = /(401|403|API_KEY_INVALID|Unauthorized|PERMISSION_DENIED)/i.test(String(lastError || ''));
+      if (isAuthErr) {
+        console.warn('AI provider authentication failed. Verify API_KEY or GEMINI_API_KEY in Settings > Secrets.');
+      } else {
+        console.warn('AI models unavailable. Last error:', lastError);
+      }
+      return res.status(isAuthErr ? 503 : 502).json({
+        error: isAuthErr
+          ? 'Moon assistant needs a valid API key configured in Settings > Secrets.'
+          : 'Moon is temporarily unable to process your request. Please try again.'
+      });
     }
 
     if (cacheKey) setCachedReply(cacheKey, reply);
