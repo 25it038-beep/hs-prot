@@ -8,6 +8,7 @@
         "includeFiles": [
           "index.html",
           "assets/**",
+          "public/**",
           "google573851dad8cd2940.html",
           ".env.example"
         ]

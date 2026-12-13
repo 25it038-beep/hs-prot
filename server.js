@@ -951,6 +951,7 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
+app.use(express.static(path.join(ROOT, 'public'), { maxAge: '1d' }));
 app.use(express.static(ROOT, { index: 'index.html', extensions: ['html'] }));
 
 // Explicit routes for Vercel serverless (express.static may not resolve __dirname correctly)
